@@ -19,7 +19,9 @@ let client: LanguageClient | undefined;
 /**
  * Start oddity-language-server for every XML document (ODDs included, as
  * ODDity maps `.odd` to `xml`): validation and completion against the
- * document's RELAX NG schema, outline, and start/end tag renaming.
+ * document's RELAX NG schema, outline, and start/end tag renaming. It also
+ * checks, completes and describes opm.toml files against opm's schema; they
+ * are matched by name, as VS Code has no TOML language of its own.
  */
 export function startXmlLanguageClient(context: vscode.ExtensionContext): vscode.Disposable {
   const module = context.asAbsolutePath(path.join("dist", "server.js"));
@@ -29,7 +31,10 @@ export function startXmlLanguageClient(context: vscode.ExtensionContext): vscode
     debug: { module, transport: TransportKind.ipc, options: { execArgv: ["--nolazy", "--inspect=6019"] } },
   };
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ language: "xml", scheme: "file" }],
+    documentSelector: [
+      { language: "xml", scheme: "file" },
+      { scheme: "file", pattern: "**/opm.toml" },
+    ],
     synchronize: {
       // only to tell the server when a schema or project settings change on disk
       fileEvents: [
