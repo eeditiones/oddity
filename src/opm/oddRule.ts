@@ -236,12 +236,19 @@ async function hover(
     return undefined;
   }
   const outcome = await traces.get(doc, root);
-  if (!outcome.ok || token.isCancellationRequested) {
+  if (token.isCancellationRequested) {
     return undefined;
+  }
+  const range = new vscode.Range(doc.positionAt(name.startOffset), doc.positionAt(name.endOffset + 1));
+  if (!outcome.ok) {
+    const failed = new vscode.MarkdownString();
+    failed.appendMarkdown(`**ODD rule** · opm could not trace this document\n\n`);
+    failed.appendCodeblock(outcome.error, "text");
+    failed.appendMarkdown(`Details are in the "ODDity: opm" output.`);
+    return new vscode.Hover(failed, range);
   }
   const { trace } = outcome;
   const reply = trace.reply;
-  const range = new vscode.Range(doc.positionAt(name.startOffset), doc.positionAt(name.endOffset + 1));
 
   const md = new vscode.MarkdownString(undefined, true);
   md.isTrusted = { enabledCommands: [COMMAND] };
@@ -324,6 +331,11 @@ class TraceCache {
       .trace({ root, file: doc.uri.fsPath, text: doc.getText(), channel })
       .then((reply): TraceOutcome => {
         if (!reply.ok) {
+          // The hover shows nothing then; say why where opm's messages go.
+          this.helper.log.appendLine(`ODD rule hover: tracing ${doc.uri.fsPath} failed: ${reply.error}`);
+          if ("traceback" in reply && reply.traceback) {
+            this.helper.log.appendLine(reply.traceback);
+          }
           return { ok: false, error: reply.error };
         }
         const byXpath = new Map<string, number[]>();
