@@ -501,7 +501,7 @@ export function previewHtml(
   const themeOptions = (["auto", "dark", "light"] as const)
     .map((t) => `<option value="${t}"${t === theme ? " selected" : ""}>${t}</option>`)
     .join("");
-  const themeSelect = `<label>Theme <select id="theme" title="Color theme of the preview">${themeOptions}</select></label>`;
+  const themeSelect = `<label id="themeLabel"${mode === "print" ? " hidden" : ""}>Theme <select id="theme" title="Color theme of the preview">${themeOptions}</select></label>`;
   const controls = collection === undefined
     ? `<label>Output <select id="mode">${options}</select></label>
   <button id="open" title="Open output in editor" aria-label="Open output in editor" disabled>${GO_TO_FILE}</button>
@@ -599,6 +599,8 @@ export function previewHtml(
   if ($("mode")) $("mode").onchange = (e) => {
     chunkPath = null;
     $("export").hidden = !${JSON.stringify(pdfModes)}.includes(e.target.value);
+    // Print output is for paper: no color theme to pick
+    $("themeLabel").hidden = e.target.value === "print";
     vscode.postMessage({ type: "mode", mode: e.target.value });
   };
   if ($("theme")) $("theme").onchange = (e) => {

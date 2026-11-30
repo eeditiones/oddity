@@ -16,7 +16,7 @@ export const isPreviewMode = (m: unknown): m is PreviewMode =>
 export function previewPage(mode: PreviewMode, output: string, pagedJs: string): string {
   switch (mode) {
     case "print":
-      return inject(output, PAGED_BOOT + `<script src="${pagedJs}" onerror="parent.postMessage({oddityPreview:'error',message:'Paged.js could not be loaded'},'*')"></script>` + THEME);
+      return inject(output, PAGED_BOOT + `<script src="${pagedJs}" onerror="parent.postMessage({oddityPreview:'error',message:'Paged.js could not be loaded'},'*')"></script>` + themeScript("light"));
     case "markdown":
       return inject(
         `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${MARKDOWN_CSS}</style></head><body>${markdown.parse(output)}</body></html>`,
@@ -169,11 +169,13 @@ const READY = `<script>parent.postMessage({oddityPreview:'done',path:location.pa
  * iframe that media feature follows the OS, not VS Code, which is why the
  * preview could not be switched before. The choice persists in
  * sessionStorage (same origin as the scroll keeper), so it survives
- * refreshes; with nothing stored, the page asks the panel.
+ * refreshes; with nothing stored, the page asks the panel. With `fixed`, the
+ * page keeps that theme and ignores the menu (print output is for paper).
  */
-const THEME = `<script>
+const themeScript = (fixed?: "light") => `<script>
 (function () {
   var KEY = "oddity-theme";
+  var FIXED = ${JSON.stringify(fixed ?? null)};
   var originals = new WeakMap();
   function rewriteList(list, owner, theme) {
     for (var i = 0; i < list.length; i++) {
@@ -220,6 +222,7 @@ const THEME = `<script>
     rewriteAll(t);
   }
   window.addEventListener("message", function (e) {
+    if (FIXED) return;
     if (e.data && (e.data.oddityTheme === "dark" || e.data.oddityTheme === "light")) apply(e.data.oddityTheme);
   });
   // Stylesheets added later (Paged.js rebuilds the DOM, links load async)
@@ -229,7 +232,8 @@ const THEME = `<script>
   }).observe(document.documentElement, { childList: true, subtree: true });
   var stored = null;
   try { stored = sessionStorage.getItem(KEY); } catch (e) {}
-  if (stored === "dark" || stored === "light") apply(stored);
+  if (FIXED) apply(FIXED);
+  else if (stored === "dark" || stored === "light") apply(stored);
   else parent.postMessage({ oddityThemeRequest: true }, "*");
   window.addEventListener("load", function () { var t = current(); if (t) rewriteAll(t); });
 })();
@@ -238,6 +242,7 @@ const THEME = `<script>
   html[data-oddity-theme="dark"] { background: #1e1e1e; }
   html[data-oddity-theme="light"] { background: #fff; }
 </style>`;
+const THEME = themeScript();
 
 /** Sheet look for the paginated print preview, from OPM Studio. */
 const PAGED_CSS = /* css */ `
@@ -251,12 +256,6 @@ const PAGED_CSS = /* css */ `
   }
   .pagedjs_page:last-of-type { margin-bottom: 12mm !important; }
   .pagedjs_first_page { margin-left: 0 !important; }
-  /* Dark theme: dim the canvas around the pages; the pages stay paper white,
-     the print CSS assumes it */
-  html[data-oddity-theme=dark], html[data-oddity-theme=dark] body { background: #161616 !important; }
-  html[data-oddity-theme=dark] .pagedjs_page {
-    box-shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 10px rgba(0,0,0,.4), 0 12px 28px rgba(0,0,0,.45) !important;
-  }
 }
 `;
 
