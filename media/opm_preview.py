@@ -10,7 +10,8 @@
 # Reply:    {"id": 1, "ok": true, "output": "<html…", "assets": {"name": "/abs/path"}}
 #       or  {"id": 1, "ok": false, "error": "…", "traceback": "…"}
 #
-# On start it writes {"ready": true, "version": "0.10.0"}: the installed opm.
+# On start it writes {"ready": true, "version": "0.10.0", "features": ["latex"]}:
+# the installed opm, and the optional output modes it has (see _features).
 #
 # Mode "chunk" takes "out" (a directory) instead of using "text", and replies
 # {"id": 1, "ok": true, "dir": "/out", "landing": "a.xml/001.html"}.
@@ -29,6 +30,15 @@
 # {"id": 1, "ok": true, "output": "<typst source>", "dir": "/out",
 #  "pages": ["page-1.svg", …]}. With "pdf" (a file) instead of "out", it writes
 # a PDF there and replies {"id": 1, "ok": true, "pdf": "/a.pdf"}.
+#
+# Mode "latex" also takes "texPath" (more folders to look for the LaTeX engine
+# in) and "out" (a directory), compiles the source with the engine opm picks,
+# as `opm transform -t latex -o x.pdf` does, to out/document.pdf, and replies
+# {"id": 1, "ok": true, "output": "<latex source>", "dir": "/out",
+#  "document": "document.pdf"}. Without an engine it replies
+# {"id": 1, "ok": true, "output": "<latex source>", "missing": "<what to install>"}.
+# With "pdf" (a file) instead of "out", it writes the PDF there and replies
+# {"id": 1, "ok": true, "pdf": "/a.pdf"}.
 import json
 import re
 import subprocess
@@ -206,6 +216,71 @@ class TypstError(Exception):
     """typst compile failed; the message is what Typst reported."""
 
 
+def _latex(req: dict) -> dict:
+    """The LaTeX output, compiled to PDF by the engine opm picks.
+
+    opm's own compile_pdf does the build, with the engine opm.toml names in
+    [transform.latex] engine, else lualatex, else tectonic, so the PDF is the
+    one `opm transform -t latex -o x.pdf` writes. opm looks for the engine on
+    PATH, which a VS Code started from the dock may lack: the folders in
+    req["texPath"] are added to it, and this interpreter's own, where
+    `pip install tecto` puts tectonic.
+    """
+    import contextlib
+    import io
+    import os
+    from opm.latex_compile import compile_pdf, latex_executable
+    project, source = _run_transform(req, 'latex')
+    if isinstance(source, bytes):
+        source = source.decode('utf-8', errors='replace')
+    path = os.environ.get('PATH', '').split(os.pathsep)
+    extra = [*req.get('texPath', []), str(Path(sys.executable).parent)]
+    os.environ['PATH'] = os.pathsep.join([*path, *(d for d in extra if d not in path)])
+    engine = project.config.latex_engine
+    try:
+        executable = latex_executable(engine)
+    except FileNotFoundError as e:
+        if req.get('pdf'):
+            raise
+        return {'ok': True, 'output': source, 'missing': str(e)}
+    # compile_pdf prints the error from the LaTeX log to stderr: keep it for the reply
+    log = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(log):
+            pdf = compile_pdf(source, root=Path(req['file']).parent, engine=executable)
+    except Exception as e:
+        messages = log.getvalue().strip()
+        sys.stderr.write(messages + '\n')
+        # opm's message points "above", to the log it printed: show the log instead
+        name = Path(executable).name
+        raise LatexError(f'{name} failed:\n\n{messages}' if messages else str(e)) from None
+    if req.get('pdf'):
+        target = Path(req['pdf'])
+        target.write_bytes(pdf)
+        return {'ok': True, 'pdf': str(target)}
+    out = Path(req['out'])
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'document.pdf').write_bytes(pdf)
+    return {'ok': True, 'output': source, 'dir': str(out), 'document': 'document.pdf'}
+
+
+class LatexError(Exception):
+    """The LaTeX engine failed; the message ends with the error from its log."""
+
+
+def _features() -> list[str]:
+    """The output modes of this opm that older ones lack, and the extension offers only when present."""
+    found = []
+    try:
+        from opm.output_modes import output_mode
+        import opm.latex_compile  # noqa: F401
+        output_mode('latex')
+        found.append('latex')
+    except Exception:  # an opm without LaTeX output
+        pass
+    return found
+
+
 def _chunk(req: dict) -> dict:
     """Chunk the saved file into req['out'], as `opm chunk` does.
 
@@ -278,7 +353,7 @@ def main() -> None:
         try:
             req = json.loads(line)
             mode = req.get('mode')
-            run = {'chunk': _chunk, 'collection': _chunk_collection, 'typst': _typst, 'trace': _trace}.get(mode, _transform)
+            run = {'chunk': _chunk, 'collection': _chunk_collection, 'typst': _typst, 'latex': _latex, 'trace': _trace}.get(mode, _transform)
             reply = run(req)
         except Exception as e:
             reply = {'ok': False, 'error': f'{type(e).__name__}: {e}', 'traceback': traceback.format_exc()}
@@ -292,5 +367,5 @@ if __name__ == '__main__':
     sys.stderr.write(f'opm {version or "?"} ready\n')
     sys.stderr.flush()
     # The extension checks the version against the oldest opm it supports
-    _write({'ready': True, 'version': version})
+    _write({'ready': True, 'version': version, 'features': _features()})
     main()

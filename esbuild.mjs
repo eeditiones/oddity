@@ -42,6 +42,13 @@ fs.copyFileSync(
   "dist/paged.polyfill.min.js"
 );
 
+// The LaTeX preview draws lualatex's PDF with pdf.js, also served from there.
+// The legacy build runs in the older Chromium of the VS Code versions supported.
+fs.mkdirSync("dist/pdfjs", { recursive: true });
+for (const file of ["pdf.min.mjs", "pdf.worker.min.mjs"]) {
+  fs.copyFileSync(`node_modules/pdfjs-dist/legacy/build/${file}`, `dist/pdfjs/${file}`);
+}
+
 if (watch) {
   const contexts = await Promise.all([
     esbuild.context(extension),

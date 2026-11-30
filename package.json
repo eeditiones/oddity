@@ -431,10 +431,11 @@
             "print",
             "markdown",
             "chunk",
-            "typst"
+            "typst",
+            "latex"
           ],
           "default": "web",
-          "markdownDescription": "Output mode a new opm preview starts with. `typst` needs the typst command; without it the preview starts with `web`."
+          "markdownDescription": "Output mode a new opm preview starts with. `typst` needs the typst command, `latex` an opm with LaTeX output; without them the preview starts with `web`."
         },
         "oddity.opm.previewTheme": {
           "type": "string",
@@ -450,6 +451,11 @@
           "type": "string",
           "default": "",
           "markdownDescription": "Path of the `typst` command, for the preview's typst mode. Empty: `typst` on the PATH, or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin` or `~/.local/bin`."
+        },
+        "oddity.opm.latex": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path of a LaTeX engine (`lualatex`, `xelatex` or `tectonic`), or of the folder it is in, for the preview's latex mode (offered when the installed opm has LaTeX output). opm uses the engine `[transform.latex] engine` in opm.toml names, else `lualatex`, else `tectonic`, and looks for it on the PATH, in this folder, in `/Library/TeX/texbin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.cargo/bin`, a TeX Live in `/usr/local/texlive`, and opm's own environment (where `pip install tecto` puts `tectonic`). Without an engine, the latex mode shows the LaTeX source."
         },
         "oddity.opm.ruleHover": {
           "type": "boolean",
@@ -503,6 +509,7 @@
     "marked": "^15.0.12",
     "marked-footnote": "^1.4.0",
     "pagedjs": "^0.4.3",
+    "pdfjs-dist": "^4.10.38",
     "typescript": "^5.4.0",
     "vscode-languageclient": "^11.0.0"
   }

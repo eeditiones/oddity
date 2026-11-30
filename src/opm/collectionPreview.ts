@@ -124,7 +124,7 @@ export class CollectionPreview {
       this.post({ type: "error", message: result.error });
       return;
     }
-    if (!("dir" in result) || "pages" in result) {
+    if (!("landing" in result)) {
       return;
     }
     const url = await this.server.publish(this.id, {

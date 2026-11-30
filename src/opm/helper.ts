@@ -11,7 +11,12 @@ export type TransformRequest =
   /** Chunk every XML file directly in the folder `folder` into the folder `out`. */
   | { root: string; folder: string; mode: "collection"; out: string }
   /** Compile the Typst output with `typst` to SVG pages in `out`, or to the PDF file `pdf`. */
-  | { root: string; file: string; mode: "typst"; text: string; typst: string; out?: string; pdf?: string };
+  | { root: string; file: string; mode: "typst"; text: string; typst: string; out?: string; pdf?: string }
+  /**
+   * The LaTeX source, also compiled to `out`/document.pdf, or to the PDF file
+   * `pdf`, by the engine opm picks; `texPath` are more folders to look for it in.
+   */
+  | { root: string; file: string; mode: "latex"; text: string; texPath: string[]; out?: string; pdf?: string };
 
 export type TransformResult =
   | { ok: true; output: string; assets: Record<string, string> }
@@ -19,6 +24,10 @@ export type TransformResult =
   | { ok: true; dir: string; landing: string }
   /** Typst pages: the source in `output`, one SVG per page in `dir`. */
   | { ok: true; output: string; dir: string; pages: string[] }
+  /** LaTeX compiled to PDF: the source in `output`, the PDF `document` in `dir`. */
+  | { ok: true; output: string; dir: string; document: string }
+  /** LaTeX without an engine to compile it: the source, and opm's word on what to install. */
+  | { ok: true; output: string; missing: string }
   /** A PDF export. */
   | { ok: true; pdf: string }
   | { ok: false; error: string; traceback?: string };
@@ -72,6 +81,8 @@ export class OpmHelper implements vscode.Disposable {
   /** The installed opm's version was checked this session: warn about it once. */
   private versionChecked = false;
   private readonly pending = new Map<number, Pending>();
+  /** Optional output modes the running opm has (media/opm_preview.py, _features). */
+  private ready?: Promise<string[]>;
   readonly log = opmLog();
 
   constructor(private readonly context: vscode.ExtensionContext) {}
@@ -100,6 +111,15 @@ export class OpmHelper implements vscode.Disposable {
       this.pending.set(id, { resolve, progress });
       proc.stdin!.write(JSON.stringify({ id, ...req }) + "\n");
     });
+  }
+
+  /**
+   * The optional output modes ("latex") the installed opm has, once it is
+   * running; none when opm is missing or too old to say.
+   */
+  async features(): Promise<string[]> {
+    const proc = await this.process();
+    return proc && this.ready ? this.ready : [];
   }
 
   /** Offer the install again on the next start (the user opened a preview anew). */
@@ -139,6 +159,8 @@ export class OpmHelper implements vscode.Disposable {
     }
     const script = path.join(this.context.extensionPath, "media", "opm_preview.py");
     this.log.appendLine(`Starting ${python} ${script}`);
+    let ready!: (features: string[]) => void;
+    this.ready = new Promise((resolve) => (ready = resolve));
     const proc = spawn(python, ["-u", script], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
@@ -146,7 +168,7 @@ export class OpmHelper implements vscode.Disposable {
     proc.stderr?.setEncoding("utf8");
     proc.stderr?.on("data", (chunk: string) => this.log.append(chunk));
     readline.createInterface({ input: proc.stdout! }).on("line", (line) => {
-      let reply: { id?: number; progress?: ChunkProgress; ready?: boolean; version?: string | null };
+      let reply: { id?: number; progress?: ChunkProgress; ready?: boolean; version?: string | null; features?: string[] };
       try {
         reply = JSON.parse(line);
       } catch {
@@ -154,6 +176,7 @@ export class OpmHelper implements vscode.Disposable {
         return;
       }
       if (reply.ready) {
+        ready(Array.isArray(reply.features) ? reply.features : []);
         this.checkVersion(python!, reply.version);
         return;
       }
@@ -165,12 +188,17 @@ export class OpmHelper implements vscode.Disposable {
         pending.resolve(reply);
       }
     });
-    proc.on("error", (err) => this.log.appendLine(`opm helper: ${err.message}`));
+    proc.on("error", (err) => {
+      this.log.appendLine(`opm helper: ${err.message}`);
+      ready([]);
+    });
     proc.on("exit", (code) => {
       this.log.appendLine(`opm helper exited (${code ?? "killed"})`);
       if (this.proc === proc) {
         this.proc = undefined;
       }
+      // Exited before it was ready (opm failed to import): no features
+      ready([]);
       // Requests the process took with it would wait forever
       for (const [id, p] of this.pending) {
         this.pending.delete(id);

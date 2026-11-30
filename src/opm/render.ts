@@ -2,7 +2,7 @@ import { Marked } from "marked";
 import markedFootnote from "marked-footnote";
 
 /** Output modes the preview renders. */
-export const PREVIEW_MODES = ["web", "print", "markdown", "chunk", "typst"] as const;
+export const PREVIEW_MODES = ["web", "print", "markdown", "chunk", "typst", "latex"] as const;
 export type PreviewMode = (typeof PREVIEW_MODES)[number];
 export const isPreviewMode = (m: unknown): m is PreviewMode =>
   PREVIEW_MODES.includes(m as PreviewMode);
@@ -63,6 +63,61 @@ export function typstPage(pages: string[], v: number): string {
   });
 })();
 </script>${THEME}</body></html>`;
+}
+
+/**
+ * The PDF the LaTeX engine compiled, drawn page by page with pdf.js (`pdfjs`: the
+ * folder the preview server serves it from), as sheets like Typst's. `v`
+ * busts the cache: the file keeps its name from one compile to the next.
+ */
+export function latexPage(pdf: string, v: number, pdfjs: string): string {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${TYPST_CSS}</style></head><body>
+<script>${SCROLL_FN}</script>
+<script type="module">
+const fail = (e) => parent.postMessage({ oddityPreview: 'error', message: 'The PDF could not be shown: ' + (e && e.message || e) }, '*');
+try {
+  const pdfjs = await import(${JSON.stringify(pdfjs + "/pdf.min.mjs")});
+  pdfjs.GlobalWorkerOptions.workerSrc = ${JSON.stringify(pdfjs + "/pdf.worker.min.mjs")};
+  const doc = await pdfjs.getDocument(${JSON.stringify(encodeURI(pdf) + "?v=" + v)}).promise;
+  const ratio = window.devicePixelRatio || 1;
+  for (let n = 1; n <= doc.numPages; n++) {
+    const page = await doc.getPage(n);
+    // CSS pixels at 96 dpi, as the browser shows a PDF at 100 %
+    const view = page.getViewport({ scale: 96 / 72 });
+    const canvas = document.createElement('canvas');
+    canvas.className = 'sheet';
+    canvas.width = Math.floor(view.width * ratio);
+    canvas.height = Math.floor(view.height * ratio);
+    canvas.style.width = view.width + 'px';
+    canvas.setAttribute('aria-label', 'Page ' + n);
+    document.body.appendChild(canvas);
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport: view, transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0] }).promise;
+  }
+  window.__oddityScroll.restore();
+  parent.postMessage({ oddityPreview: 'done', pages: doc.numPages }, '*');
+} catch (e) {
+  fail(e);
+}
+</script>${THEME}</body></html>`;
+}
+
+/**
+ * The LaTeX source, when there is no LaTeX engine to typeset it, with opm's
+ * note on what to install (`missing`).
+ */
+export function latexSourcePage(source: string, missing: string): string {
+  const escaped = escapeHtml(source);
+  return inject(
+    `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${LATEX_SOURCE_CSS}</style></head><body>` +
+      `<p class="note">The preview shows the LaTeX source. ${escapeHtml(missing)} ` +
+      `If it is installed in a folder VS Code does not search, point the <code>oddity.opm.latex</code> setting at it. ` +
+      `Then restart opm to see the typeset pages.</p><pre>${escaped}</pre></body></html>`,
+    SCROLL_KEEPER + READY + THEME
+  );
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
 const markdown = new Marked().use(markedFootnote());
@@ -236,6 +291,10 @@ html[data-oddity-theme=dark] .sheet {
   box-shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 10px rgba(0,0,0,.4), 0 12px 28px rgba(0,0,0,.45);
 }
 `;
+
+const LATEX_SOURCE_CSS =
+  "body{margin:0;padding:1rem;color:#222;background:#fff;font:13px/1.5 system-ui,sans-serif}.note{margin:0 0 1rem;padding:.5rem .75rem;border-left:3px solid #c90;background:#fbf6e9}pre{margin:0;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap}" +
+  "html[data-oddity-theme=dark] body{color:#d4d4d4;background:#1e1e1e}html[data-oddity-theme=dark] .note{background:#2d2a20;border-left-color:#a80}";
 
 const MARKDOWN_CSS =
   "body{font:15px/1.6 system-ui,sans-serif;max-width:46rem;margin:1.5rem auto;padding:0 1rem;color:#222;background:#fff}pre,code{font-family:ui-monospace,monospace;background:#f3f3f0}pre{padding:.75rem;overflow:auto}blockquote{margin-left:0;padding-left:1rem;border-left:3px solid #ccc;color:#555}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.25rem .5rem}img{max-width:100%}.footnotes{margin-top:2rem;border-top:1px solid #ccc;font-size:.9em}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}" +

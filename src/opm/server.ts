@@ -46,8 +46,12 @@ const TYPES: Record<string, string> = {
   ".ttf": "font/ttf",
   ".otf": "font/otf",
   ".xml": "application/xml",
+  ".pdf": "application/pdf",
   ".txt": "text/plain; charset=utf-8",
 };
+
+/** The files of pdf.js the LaTeX preview loads (esbuild.mjs copies them to dist/pdfjs). */
+const PDFJS_FILES = new Set(["pdf.min.mjs", "pdf.worker.min.mjs"]);
 
 /**
  * A local HTTP server for the preview frames, standing in for the folder
@@ -78,6 +82,11 @@ export class PreviewServer implements vscode.Disposable {
   /** Path of the bundled Paged.js polyfill on this server. */
   get pagedJsPath(): string {
     return `/${this.token}/_oddity/paged.polyfill.min.js`;
+  }
+
+  /** Folder of the bundled pdf.js (pdf.min.mjs, pdf.worker.min.mjs) on this server. */
+  get pdfJsPath(): string {
+    return `/${this.token}/_oddity/pdfjs`;
   }
 
   remove(id: string): void {
@@ -127,6 +136,9 @@ export class PreviewServer implements vscode.Disposable {
     }
     if (parts[1] === "_oddity" && parts[2] === "paged.polyfill.min.js") {
       return this.sendFile(res, path.join(this.extensionPath, "dist", "paged.polyfill.min.js"));
+    }
+    if (parts[1] === "_oddity" && parts[2] === "pdfjs" && PDFJS_FILES.has(parts[3]) && parts.length === 4) {
+      return this.sendFile(res, path.join(this.extensionPath, "dist", "pdfjs", parts[3]));
     }
     const site = parts[1] === "p" ? this.sites.get(parts[2]) : undefined;
     if (!site) {

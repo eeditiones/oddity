@@ -111,6 +111,60 @@ export function locateTypst(): string | undefined {
   return dirs.map((d) => path.join(d, exe)).find(isFile);
 }
 
+/**
+ * Folders to look for a LaTeX engine in, besides the PATH: the
+ * `oddity.opm.latex` setting (an engine, or the folder it is in), and the
+ * folders TeX distributions and Tectonic install to, which a VS Code started
+ * from the dock may not have on its PATH (MacTeX and BasicTeX use
+ * /Library/TeX/texbin, Homebrew /opt/homebrew/bin, cargo ~/.cargo/bin). Which
+ * engine runs is up to opm: the one opm.toml names in `[transform.latex]
+ * engine`, else lualatex, else tectonic.
+ */
+export function texSearchPath(): string[] {
+  const explicit = vscode.workspace.getConfiguration("oddity.opm").get<string>("latex")?.trim();
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? "";
+  const dirs = [
+    ...(explicit ? [isFile(explicit) ? path.dirname(explicit) : explicit] : []),
+    "/Library/TeX/texbin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    path.join(home, ".cargo", "bin"),
+    ...texLiveBins(),
+  ];
+  return [...new Set(dirs)].filter(isDir);
+}
+
+/** The bin folders of TeX Live installs in its default place, newest year first. */
+function texLiveBins(): string[] {
+  const root = process.platform === "win32" ? "C:\\texlive" : "/usr/local/texlive";
+  try {
+    return fs
+      .readdirSync(root)
+      .filter((year) => /^\d{4}$/.test(year))
+      .sort()
+      .reverse()
+      .flatMap((year) => {
+        const bin = path.join(root, year, "bin");
+        try {
+          return fs.readdirSync(bin).map((arch) => path.join(bin, arch));
+        } catch {
+          return [];
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
+function isDir(dir: string): boolean {
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function isFile(file: string): boolean {
   try {
     return fs.statSync(file).isFile();

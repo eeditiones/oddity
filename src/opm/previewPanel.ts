@@ -5,10 +5,10 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { CollectionPreview, collectionFolders } from "./collectionPreview";
 import { OpmHelper } from "./helper";
-import { locateTypst } from "./locate";
+import { locateTypst, texSearchPath } from "./locate";
 import { OutputDocuments } from "./outputDocuments";
 import { findOpmProject, isPreviewable, OpmProject } from "./project";
-import { chunkPage, isPreviewMode, PREVIEW_MODES, previewPage, PreviewMode, typstPage } from "./render";
+import { chunkPage, isPreviewMode, latexPage, latexSourcePage, PREVIEW_MODES, previewPage, PreviewMode, typstPage } from "./render";
 import { PreviewServer } from "./server";
 
 const DEBOUNCE_MS = 400;
@@ -56,7 +56,9 @@ export function previewModeFor(uri: vscode.Uri): PreviewMode {
  * whenever a file of the project (ODD, CSS, templates, opm.toml) is saved.
  * The chunk mode publishes a folder of pages instead of one, from the saved
  * file, so it refreshes on save only. The typst mode, offered when the typst
- * command is found, shows the pages Typst compiles, as SVG images.
+ * command is found, shows the pages Typst compiles, as SVG images. The latex
+ * mode, offered when the installed opm has LaTeX output, shows the pages
+ * the LaTeX engine opm picks typesets, or the LaTeX source when there is none.
  */
 export function registerOpmPreview(context: vscode.ExtensionContext, helper: OpmHelper): vscode.Disposable {
   const server = new PreviewServer(context.extensionPath);
@@ -155,7 +157,7 @@ export function registerOpmPreview(context: vscode.ExtensionContext, helper: Opm
     vscode.commands.registerCommand("oddity.opmRestart", () => {
       helper.allowInstallPrompt();
       helper.restart();
-      panels.forEach((p) => p.restarted());
+      panels.forEach((p) => void p.restarted());
       collections.forEach((p) => p.restarted());
     }),
     {
@@ -183,6 +185,10 @@ class OpmPreview {
   private readonly tmpDir = path.join(os.tmpdir(), "oddity-preview", this.id);
   /** The typst command; without it there is no typst mode. */
   private typst = locateTypst();
+  /** More folders to look for a LaTeX engine in; without one the latex mode shows the source. */
+  private texPath = texSearchPath();
+  /** Optional output modes the installed opm has; without "latex" there is no latex mode. */
+  private features: string[] = [];
 
   constructor(
     private readonly context: vscode.ExtensionContext,
@@ -194,7 +200,8 @@ class OpmPreview {
     private readonly onDispose: () => void
   ) {
     const configured = vscode.workspace.getConfiguration("oddity.opm").get("defaultMode");
-    this.mode = isPreviewMode(configured) && this.available().includes(configured) ? configured : "web";
+    // render() falls back to web once it knows the modes opm has
+    this.mode = isPreviewMode(configured) ? configured : "web";
     this.theme = initialPreviewTheme(context);
     this.panel = vscode.window.createWebviewPanel(
       "oddity.opmPreview",
@@ -234,14 +241,27 @@ class OpmPreview {
   }
 
   private available(): PreviewMode[] {
-    return PREVIEW_MODES.filter((m) => m !== "typst" || this.typst);
+    return PREVIEW_MODES.filter(
+      (m) => (m !== "typst" || this.typst) && (m !== "latex" || this.features.includes("latex"))
+    );
+  }
+
+  /** The modes the Export PDF button works in. */
+  private pdfModes(): PreviewMode[] {
+    // Whether opm finds a LaTeX engine shows only when it runs: a failed export says what to install
+    return [...(this.typst ? ["typst" as const] : []), ...(this.features.includes("latex") ? ["latex" as const] : [])];
   }
 
   /** (Re)build the panel; it asks for the output once it has loaded. */
   private async render(): Promise<void> {
-    const origin = await this.server.origin();
+    const [origin, features] = await Promise.all([this.server.origin(), this.helper.features()]);
+    this.features = features;
+    if (!this.available().includes(this.mode)) {
+      this.mode = "web";
+      openModes.set(this.doc.uri.toString(), this.mode);
+    }
     this.ready = false;
-    this.panel.webview.html = previewHtml(origin, this.mode, this.available(), undefined, this.theme, colorThemeKind());
+    this.panel.webview.html = previewHtml(origin, this.mode, this.available(), undefined, this.theme, colorThemeKind(), this.pdfModes());
   }
 
   /** VS Code's color theme changed: with "auto" the preview follows it. */
@@ -249,18 +269,21 @@ class OpmPreview {
     this.post({ type: "themeKind", kind: colorThemeKind() });
   }
 
-  /** The opm process restarted: look for typst again (it may just have been installed). */
-  restarted(): void {
-    const had = !!this.typst;
+  /**
+   * The opm process restarted: look for typst and LaTeX again (they may
+   * just have been installed), and ask opm which modes it has (it may have
+   * been upgraded).
+   */
+  async restarted(): Promise<void> {
+    const before = this.available().join() + "|" + this.pdfModes().join();
     this.typst = locateTypst();
-    if (had === !!this.typst) {
+    this.texPath = texSearchPath();
+    this.features = await this.helper.features();
+    if (before === this.available().join() + "|" + this.pdfModes().join()) {
       void this.refresh();
       return;
     }
-    if (!this.typst && this.mode === "typst") {
-      this.mode = "web";
-      openModes.set(this.doc.uri.toString(), this.mode);
-    }
+    // Modes came or went: the menu changes (render falls back to web if need be)
     void this.render();
   }
 
@@ -304,8 +327,8 @@ class OpmPreview {
   }
 
   private async exportPdf(): Promise<void> {
-    const typst = this.typst;
-    if (!typst) {
+    const { typst, mode } = this;
+    if (!this.pdfModes().includes(mode)) {
       return;
     }
     const target = await vscode.window.showSaveDialog({
@@ -317,15 +340,12 @@ class OpmPreview {
     }
     const result = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: "Exporting PDF…" },
-      () =>
-        this.helper.transform({
-          root: this.project.config,
-          file: this.doc.uri.fsPath,
-          mode: "typst",
-          text: this.doc.getText(),
-          typst,
-          pdf: target.fsPath,
-        })
+      () => {
+        const job = { root: this.project.config, file: this.doc.uri.fsPath, text: this.doc.getText(), pdf: target.fsPath };
+        return this.helper.transform(
+          mode === "typst" ? { ...job, mode, typst: typst! } : { ...job, mode: "latex", texPath: this.texPath }
+        );
+      }
     );
     if (!result.ok) {
       if (result.traceback) {
@@ -361,7 +381,9 @@ class OpmPreview {
         ? { root: this.project.config, file, mode, out: path.join(this.tmpDir, "chunk") }
         : mode === "typst" && this.typst
           ? { root: this.project.config, file, mode, text, typst: this.typst, out: path.join(this.tmpDir, "typst") }
-          : { root: this.project.config, file, mode, text }
+          : mode === "latex"
+            ? { root: this.project.config, file, mode, text, texPath: this.texPath, out: path.join(this.tmpDir, "latex") }
+            : { root: this.project.config, file, mode, text }
     );
     if (seq !== this.seq) {
       return;
@@ -378,7 +400,20 @@ class OpmPreview {
     if ("pdf" in result) {
       return;
     }
-    if ("pages" in result) {
+    if ("document" in result) {
+      this.output = { mode, text: result.output };
+      this.outputs.set(OutputDocuments.uri(this.id, this.doc.fileName, mode), result.output);
+      url = await this.server.publish(this.id, {
+        html: latexPage(result.document, seq, this.server.pdfJsPath),
+        dir: result.dir,
+        docDir,
+        root: this.project.scope,
+      });
+    } else if ("missing" in result) {
+      this.output = { mode, text: result.output };
+      this.outputs.set(OutputDocuments.uri(this.id, this.doc.fileName, mode), result.output);
+      url = await this.server.publish(this.id, { html: latexSourcePage(result.output, result.missing), docDir, root: this.project.scope });
+    } else if ("pages" in result) {
       this.output = { mode, text: result.output };
       this.outputs.set(OutputDocuments.uri(this.id, this.doc.fileName, mode), result.output);
       url = await this.server.publish(this.id, {
@@ -450,7 +485,8 @@ export function previewHtml(
   modes: readonly PreviewMode[],
   collection?: string,
   theme: PreviewTheme = "auto",
-  kind: "dark" | "light" = "dark"
+  kind: "dark" | "light" = "dark",
+  pdfModes: readonly PreviewMode[] = []
 ): string {
   const nonce = randomBytes(16).toString("base64");
   const csp = [
@@ -469,7 +505,7 @@ export function previewHtml(
   const controls = collection === undefined
     ? `<label>Output <select id="mode">${options}</select></label>
   <button id="open" title="Open output in editor" aria-label="Open output in editor" disabled>${GO_TO_FILE}</button>
-  <button id="export" class="icon" title="Export PDF" aria-label="Export PDF"${mode === "typst" ? "" : " hidden"}>${FILE_PDF}</button>
+  <button id="export" class="icon" title="Export PDF" aria-label="Export PDF"${pdfModes.includes(mode) ? "" : " hidden"}>${FILE_PDF}</button>
   ${themeSelect}`
     : `<span class="name" title="Every XML file directly in this folder, chunked as opm chunk does">${escapeHtml(collection)}</span>
   <button id="rebuild" class="icon" title="Chunk the collection again, with the saved files" aria-label="Rebuild">${REFRESH}</button>
@@ -562,7 +598,7 @@ export function previewHtml(
   on("rebuild", () => vscode.postMessage({ type: "rebuild" }));
   if ($("mode")) $("mode").onchange = (e) => {
     chunkPath = null;
-    $("export").hidden = e.target.value !== "typst";
+    $("export").hidden = !${JSON.stringify(pdfModes)}.includes(e.target.value);
     vscode.postMessage({ type: "mode", mode: e.target.value });
   };
   if ($("theme")) $("theme").onchange = (e) => {
