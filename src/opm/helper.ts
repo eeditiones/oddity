@@ -18,16 +18,23 @@ export type TransformRequest =
    */
   | { root: string; file: string; mode: "latex"; text: string; texPath: string[]; out?: string; pdf?: string };
 
+/**
+ * The ODD opm rendered the document with: the first of its odd_rules that
+ * matched, else the configured one; null for opm's packaged default. Absent
+ * from chunk runs and PDF exports.
+ */
+type RenderedWith = { odd?: string | null };
+
 export type TransformResult =
-  | { ok: true; output: string; assets: Record<string, string> }
+  | ({ ok: true; output: string; assets: Record<string, string> } & RenderedWith)
   /** A chunk run: the pages are in `dir`; `landing` is the one to open first. */
   | { ok: true; dir: string; landing: string }
   /** Typst pages: the source in `output`, one SVG per page in `dir`. */
-  | { ok: true; output: string; dir: string; pages: string[] }
+  | ({ ok: true; output: string; dir: string; pages: string[] } & RenderedWith)
   /** LaTeX compiled to PDF: the source in `output`, the PDF `document` in `dir`. */
-  | { ok: true; output: string; dir: string; document: string }
+  | ({ ok: true; output: string; dir: string; document: string } & RenderedWith)
   /** LaTeX without an engine to compile it: the source, and opm's word on what to install. */
-  | { ok: true; output: string; missing: string }
+  | ({ ok: true; output: string; missing: string } & RenderedWith)
   /** A PDF export. */
   | { ok: true; pdf: string }
   | { ok: false; error: string; traceback?: string };
@@ -45,7 +52,7 @@ export interface ChunkProgress {
 export interface TraceReply {
   ok: true;
   channel: string;
-  /** The project's ODD for this channel. */
+  /** The ODD that rendered the document in this channel (odd_rules applied); null for opm's packaged default. */
   odd: string | null;
   /** ODD files by the name the models table's `source` uses. */
   sources: Record<string, string>;

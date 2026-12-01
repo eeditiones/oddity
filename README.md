@@ -175,6 +175,10 @@ Choose the kind of output at the top of the preview:
 **Open output** shows the result as text, for instance the HTML of the web page,
 in a separate tab that keeps following the preview.
 
+The top of the preview also names the ODD the document was rendered with. When
+opm.toml has odd rules, this is the ODD whose rule matched the document; click
+its name to open it. **built-in ODD** means opm used its own default ODD.
+
 To see a whole collection, right-click a folder of the project and choose
 **Preview Collection with opm**. It shows the pages of every document in that
 folder, with an index page. Because this can take a while, it is not redone on

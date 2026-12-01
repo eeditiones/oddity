@@ -7,7 +7,11 @@
 #
 # Request:  {"id": 1, "root": "/project", "file": "/project/data/a.xml",
 #            "text": "<TEI …", "mode": "web"}
-# Reply:    {"id": 1, "ok": true, "output": "<html…", "assets": {"name": "/abs/path"}}
+# Reply:    {"id": 1, "ok": true, "output": "<html…", "assets": {"name": "/abs/path"},
+#            "odd": "/abs/main.odd"}
+#       ("odd": the ODD opm picked for the document, by its odd_rules or the
+#        configured one; null for opm's packaged default. The typst and latex
+#        replies carry it too.)
 #       or  {"id": 1, "ok": false, "error": "…", "traceback": "…"}
 #
 # On start it writes {"ready": true, "version": "0.10.0", "features": ["latex"]}:
@@ -103,7 +107,8 @@ def _assets(project: Project, mode: str) -> dict[str, str]:
     return {source.name: str(source) for source in sources}
 
 
-def _run_transform(req: dict, mode: str) -> tuple[Project, str | bytes]:
+def _run_transform(req: dict, mode: str) -> tuple[Project, str | bytes, str | None]:
+    """Transform the editor's text; also returns the ODD that rendered it (None: opm's packaged default)."""
     root = Path(req['root'])
     file = Path(req['file'])
     _use_project(root)
@@ -112,15 +117,31 @@ def _run_transform(req: dict, mode: str) -> tuple[Project, str | bytes]:
     # resolve against the real file although it may not be saved yet.
     parser = etree.XMLParser(remove_blank_text=False, resolve_entities=False)
     tree = etree.fromstring(req['text'].encode('utf-8'), parser, base_url=str(file)).getroottree()
-    return project, project.transform(tree, mode=mode, parameters={'input_path': str(file)})
+    odd = _odd_for(project, root, tree, mode)
+    # Pass the ODD on, so opm does not match its odd_rules a second time
+    output = project.transform(tree, mode=mode, odd=odd, parameters={'input_path': str(file)})
+    return project, output, str(odd) if odd else None
+
+
+def _odd_for(project: Project, root: Path, tree, mode: str) -> Path | None:
+    """The ODD opm renders tree with in mode: the first of its odd_rules that
+    matches, else the configured one; None for opm's packaged default."""
+    if hasattr(project, 'odd_for_document'):
+        odd = project.odd_for_document(tree, mode)
+    else:  # an opm without odd_rules
+        from opm.output_modes import output_mode
+        odd = project.config.odd_for_type(output_mode(mode).name)
+    if odd is not None and not odd.is_absolute():
+        odd = root / odd
+    return odd
 
 
 def _transform(req: dict) -> dict:
     mode = req.get('mode') or 'web'
-    project, output = _run_transform(req, mode)
+    project, output, odd = _run_transform(req, mode)
     if isinstance(output, bytes):
         output = output.decode('utf-8', errors='replace')
-    return {'ok': True, 'output': output, 'assets': _assets(project, mode)}
+    return {'ok': True, 'output': output, 'assets': _assets(project, mode), 'odd': odd}
 
 
 def _trace(req: dict) -> dict:
@@ -136,7 +157,7 @@ def _trace(req: dict) -> dict:
     """
     channel = req.get('channel') or 'web'
     mode = 'json' if channel == 'web' else f'json-{channel}'
-    project, output = _run_transform(req, mode)
+    _, output, odd = _run_transform(req, mode)
     if isinstance(output, bytes):
         output = output.decode('utf-8', errors='replace')
     data = json.loads(output)
@@ -152,11 +173,8 @@ def _trace(req: dict) -> dict:
             walk(node.get('children') or [])
 
     walk(data.get('document') or [])
-    odd = project.config.odd_for_type(mode)
-    if odd is not None and not odd.is_absolute():
-        odd = Path(req['root']) / odd
-    return {'ok': True, 'channel': channel, 'odd': str(odd) if odd else None,
-            'sources': _odd_chain(odd) if odd else {}, 'records': records,
+    return {'ok': True, 'channel': channel, 'odd': odd,
+            'sources': _odd_chain(Path(odd)) if odd else {}, 'records': records,
             'models': data.get('models') or {}}
 
 
@@ -186,7 +204,7 @@ def _typst(req: dict) -> dict:
     Typst gets the source on stdin with the XML's folder as its root, as
     `opm transform -t typst` does, so image paths resolve next to the document.
     """
-    _, source = _run_transform(req, 'typst')
+    _, source, odd = _run_transform(req, 'typst')
     if isinstance(source, bytes):
         source = source.decode('utf-8', errors='replace')
     file = Path(req['file'])
@@ -209,7 +227,7 @@ def _typst(req: dict) -> dict:
     if req.get('pdf'):
         return {'ok': True, 'pdf': str(target)}
     pages = sorted(out.glob('page-*.svg'), key=lambda p: int(re.sub(r'\D', '', p.name) or 0))
-    return {'ok': True, 'output': source, 'dir': str(out), 'pages': [p.name for p in pages]}
+    return {'ok': True, 'output': source, 'dir': str(out), 'pages': [p.name for p in pages], 'odd': odd}
 
 
 class TypstError(Exception):
@@ -230,7 +248,7 @@ def _latex(req: dict) -> dict:
     import io
     import os
     from opm.latex_compile import compile_pdf, latex_executable
-    project, source = _run_transform(req, 'latex')
+    project, source, odd = _run_transform(req, 'latex')
     if isinstance(source, bytes):
         source = source.decode('utf-8', errors='replace')
     path = os.environ.get('PATH', '').split(os.pathsep)
@@ -242,7 +260,7 @@ def _latex(req: dict) -> dict:
     except FileNotFoundError as e:
         if req.get('pdf'):
             raise
-        return {'ok': True, 'output': source, 'missing': str(e)}
+        return {'ok': True, 'output': source, 'missing': str(e), 'odd': odd}
     # compile_pdf prints the error from the LaTeX log to stderr: keep it for the reply
     log = io.StringIO()
     try:
@@ -261,7 +279,7 @@ def _latex(req: dict) -> dict:
     out = Path(req['out'])
     out.mkdir(parents=True, exist_ok=True)
     (out / 'document.pdf').write_bytes(pdf)
-    return {'ok': True, 'output': source, 'dir': str(out), 'document': 'document.pdf'}
+    return {'ok': True, 'output': source, 'dir': str(out), 'document': 'document.pdf', 'odd': odd}
 
 
 class LatexError(Exception):

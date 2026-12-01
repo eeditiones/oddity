@@ -224,6 +224,8 @@ class OpmPreview {
   private ready = false;
   /** Latest output, for "Open output". */
   private output?: { mode: PreviewMode; text: string };
+  /** The ODD the latest output was rendered with, for the ODD button. */
+  private odd?: string;
   /** Where chunk runs and Typst write their pages; removed with the panel. */
   private readonly tmpDir = path.join(os.tmpdir(), "oddity-preview", this.id);
   /** The typst command; without it there is no typst mode. */
@@ -378,6 +380,8 @@ class OpmPreview {
     } else if (msg.type === "openOutput" && this.output) {
       const { mode, text } = this.output;
       void this.outputs.open(OutputDocuments.uri(this.id, this.doc.fileName, mode), text);
+    } else if (msg.type === "openOdd" && this.odd) {
+      void vscode.commands.executeCommand("vscode.open", vscode.Uri.file(this.odd));
     } else if (msg.type === "exportPdf") {
       void this.exportPdf();
     } else if (msg.type === "restart") {
@@ -503,11 +507,15 @@ class OpmPreview {
         root: this.project.scope,
       });
     }
+    // Chunk runs say nothing of their ODD: the button hides
+    const odd = "odd" in result ? result.odd : undefined;
+    this.odd = odd ?? undefined;
     this.post({
       type: "show",
       url: url.toString(true),
       v: seq,
       mode,
+      odd,
       dirty: mode === "chunk" && this.doc.isDirty,
       elapsed: Date.now() - started,
     });
@@ -583,7 +591,8 @@ export function previewHtml(
   <button id="open" title="Open output in editor" aria-label="Open output in editor" disabled>${GO_TO_FILE}</button>
   <button id="export" class="icon" title="Export PDF" aria-label="Export PDF"${pdfModes.includes(mode) ? "" : " hidden"}>${FILE_PDF}</button>
   ${sheetTools}
-  ${themeSelect}`
+  ${themeSelect}
+  <span id="oddInfo" class="oddInfo" hidden><button id="odd" class="link"></button></span>`
     : `<span class="name" title="Every XML file directly in this folder, chunked as opm chunk does">${escapeHtml(collection)}</span>
   <button id="rebuild" class="icon" title="Chunk the collection again, with the saved files" aria-label="Rebuild">${REFRESH}</button>
   ${themeSelect}
@@ -612,6 +621,10 @@ export function previewHtml(
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .status.busy::before { animation: none; } }
   .name { font-weight: 600; white-space: nowrap; }
+  .oddInfo { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--vscode-descriptionForeground); white-space: nowrap; }
+  button.link { min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 2px 0; border: 0; background: none; color: var(--vscode-textLink-foreground); }
+  button.link:hover:enabled { text-decoration: underline; }
+  button.link:disabled { opacity: 1; color: var(--vscode-foreground); }
   .location { flex: 1 1 auto; min-width: 8em; font: inherit; font-family: var(--vscode-editor-font-family, monospace); color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; padding: 2px 6px; }
   .location:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
   main { position: relative; flex: 1; min-height: 0; }
@@ -691,6 +704,7 @@ export function previewHtml(
   on("open", () => vscode.postMessage({ type: "openOutput" }));
   on("export", () => vscode.postMessage({ type: "exportPdf" }));
   on("rebuild", () => vscode.postMessage({ type: "rebuild" }));
+  on("odd", () => vscode.postMessage({ type: "openOdd" }));
   if ($("mode")) $("mode").onchange = (e) => {
     chunkPath = null;
     $("export").hidden = !${JSON.stringify(pdfModes)}.includes(e.target.value);
@@ -719,6 +733,22 @@ export function previewHtml(
   const took = (ms) => ms < 2000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s";
   $("log").onclick = () => vscode.postMessage({ type: "log" });
   $("restart").onclick = () => vscode.postMessage({ type: "restart" });
+
+  /** The ODD the output was rendered with: a path, null for opm's own, undefined when unknown (chunk). */
+  function showOdd(odd) {
+    if (!$("oddInfo")) return;
+    $("oddInfo").hidden = odd === undefined;
+    const button = $("odd");
+    if (odd) {
+      button.textContent = odd.split(/[\\\\/]/).pop();
+      button.title = "Rendered with " + odd + " (picked by the odd rules or ODD setting in opm.toml). Click to open it.";
+      button.disabled = false;
+    } else {
+      button.textContent = "built-in ODD";
+      button.title = "Rendered with opm's packaged default ODD: opm.toml sets no ODD for this output";
+      button.disabled = true;
+    }
+  }
 
   function setStatus(text, busy) {
     status.textContent = text;
@@ -776,6 +806,7 @@ export function previewHtml(
           $("open").hidden = mode === "chunk";
           $("open").disabled = false;
         }
+        showOdd(m.odd);
         const url = new URL(m.url);
         // Stay on the chunk page being read, if it is still there
         if (mode === "chunk" && chunkPath) url.pathname = chunkPath;
