@@ -219,8 +219,13 @@ class OpmPreview {
   private layout: PreviewLayout;
   private zoom: PreviewZoom;
   private timer?: NodeJS.Timeout;
-  /** Newest request; replies to older ones are dropped. */
+  /** Number of the latest render, so the page reloads its images and PDF. */
   private seq = 0;
+  /** A render is with opm. */
+  private running = false;
+  /** Something changed while a render was running: render again when it is done. */
+  private again = false;
+  private disposed = false;
   private ready = false;
   /** Latest output, for "Open output". */
   private output?: { mode: PreviewMode; text: string };
@@ -347,6 +352,8 @@ class OpmPreview {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.again = false;
     clearTimeout(this.timer);
     openModes.delete(this.doc.uri.toString());
     this.server.remove(this.id);
@@ -430,11 +437,33 @@ class OpmPreview {
     this.timer = setTimeout(() => void this.refresh(), DEBOUNCE_MS);
   }
 
+  /**
+   * Render the document now, or, while a render is running, once it is done.
+   * Only one request per preview is ever with opm: requests sent faster than
+   * opm answers them would queue up, each holding a copy of the document.
+   */
   async refresh(): Promise<void> {
     if (!this.ready) {
       return;
     }
     clearTimeout(this.timer);
+    if (this.running) {
+      this.again = true;
+      return;
+    }
+    this.running = true;
+    try {
+      await this.run();
+    } finally {
+      this.running = false;
+    }
+    if (this.again) {
+      this.again = false;
+      void this.refresh();
+    }
+  }
+
+  private async run(): Promise<void> {
     const seq = ++this.seq;
     const mode = this.mode;
     const started = Date.now();
@@ -450,7 +479,8 @@ class OpmPreview {
             ? { root: this.project.config, file, mode, text, texPath: this.texPath, out: path.join(this.tmpDir, "latex") }
             : { root: this.project.config, file, mode, text }
     );
-    if (seq !== this.seq) {
+    // The panel closed, or its mode changed while opm was busy: the next run shows the new one
+    if (this.disposed || mode !== this.mode) {
       return;
     }
     if (!result.ok) {
