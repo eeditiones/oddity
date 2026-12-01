@@ -34,20 +34,59 @@ export function initialPreviewTheme(context: vscode.ExtensionContext): PreviewTh
   return isPreviewTheme(configured) ? configured : "auto";
 }
 
+/** How the typst and latex modes lay out their pages: one column, or book-style spreads. */
+export type PreviewLayout = "single" | "spread";
+const isPreviewLayout = (l: unknown): l is PreviewLayout => l === "single" || l === "spread";
+/** Zoom of the typst and latex pages: shrunk to fit the panel, or a factor (.25–4). */
+export type PreviewZoom = "fit" | number;
+const isPreviewZoom = (z: unknown): z is PreviewZoom =>
+  z === "fit" || (typeof z === "number" && z >= 0.25 && z <= 4);
+/** The modes whose pages the Pages menu lays out. */
+const SHEET_MODES: readonly PreviewMode[] = ["typst", "latex"];
+
+const IGNORED = new Set([".git", "__pycache__"]);
+
+/**
+ * Watch the files of `project` on disk, its opm.toml folder too when that lies
+ * elsewhere, and call `changed` with each file created, changed or deleted:
+ * edits made outside VS Code, a git checkout, a build step. `.git` is left
+ * out, and `__pycache__`, which importing the project's extensions writes.
+ */
+export function watchProject(project: OpmProject, changed: (file: string) => void): vscode.Disposable {
+  const roots = isInside(project.config, project.scope) ? [project.scope] : [project.scope, project.config];
+  const subs = roots.flatMap((root) => {
+    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(root), "**/*"));
+    const on = (uri: vscode.Uri) => {
+      if (!uri.fsPath.split(path.sep).some((part) => IGNORED.has(part))) {
+        changed(uri.fsPath);
+      }
+    };
+    return [watcher, watcher.onDidCreate(on), watcher.onDidChange(on), watcher.onDidDelete(on)];
+  });
+  return vscode.Disposable.from(...subs);
+}
+
 /** The output mode of each open preview, by document URI. */
 const openModes = new Map<string, PreviewMode>();
 
-/**
- * The output mode the preview of `uri` shows, or else the configured default
- * one: which channel "Show ODD Rule" records.
- */
-export function previewModeFor(uri: vscode.Uri): PreviewMode {
-  const open = openModes.get(uri.toString());
-  if (open) {
-    return open;
+/** The output mode last picked in a preview of this workspace (workspaceState). */
+let lastMode: PreviewMode | undefined;
+
+/** The mode a new preview starts with: the one last picked, else the setting. */
+function defaultMode(): PreviewMode {
+  if (lastMode) {
+    return lastMode;
   }
   const configured = vscode.workspace.getConfiguration("oddity.opm").get("defaultMode");
   return isPreviewMode(configured) ? configured : "web";
+}
+
+/**
+ * The output mode the preview of `uri` shows, or else the one a new preview
+ * would start with: which channel "Show ODD Rule" records.
+ */
+export function previewModeFor(uri: vscode.Uri): PreviewMode {
+  return openModes.get(uri.toString()) ?? defaultMode();
 }
 
 /**
@@ -61,6 +100,8 @@ export function previewModeFor(uri: vscode.Uri): PreviewMode {
  * the LaTeX engine opm picks typesets, or the LaTeX source when there is none.
  */
 export function registerOpmPreview(context: vscode.ExtensionContext, helper: OpmHelper): vscode.Disposable {
+  const stored = context.workspaceState.get("oddity.previewMode");
+  lastMode = isPreviewMode(stored) ? stored : undefined;
   const server = new PreviewServer(context.extensionPath);
   const outputs = new OutputDocuments();
   const panels = new Map<string, OpmPreview>();
@@ -175,6 +216,8 @@ class OpmPreview {
   private readonly subs: vscode.Disposable[] = [];
   private mode: PreviewMode;
   private theme: PreviewTheme;
+  private layout: PreviewLayout;
+  private zoom: PreviewZoom;
   private timer?: NodeJS.Timeout;
   /** Newest request; replies to older ones are dropped. */
   private seq = 0;
@@ -199,10 +242,13 @@ class OpmPreview {
     private readonly project: OpmProject,
     private readonly onDispose: () => void
   ) {
-    const configured = vscode.workspace.getConfiguration("oddity.opm").get("defaultMode");
     // render() falls back to web once it knows the modes opm has
-    this.mode = isPreviewMode(configured) ? configured : "web";
+    this.mode = defaultMode();
     this.theme = initialPreviewTheme(context);
+    const layout = context.workspaceState.get("oddity.previewLayout");
+    this.layout = isPreviewLayout(layout) ? layout : "single";
+    const zoom = context.workspaceState.get("oddity.previewZoom");
+    this.zoom = isPreviewZoom(zoom) ? zoom : "fit";
     this.panel = vscode.window.createWebviewPanel(
       "oddity.opmPreview",
       `Preview ${path.basename(doc.fileName)}`,
@@ -236,6 +282,13 @@ class OpmPreview {
         if (saved === this.doc ? this.mode === "chunk" : isInside(saved.uri.fsPath, this.project.scope)) {
           this.schedule();
         }
+      }),
+      // The same files changed on disk, by another program or a git checkout
+      // (a save in VS Code also lands here: the debounce makes it one refresh)
+      watchProject(project, (file) => {
+        if (file !== this.doc.uri.fsPath || this.mode === "chunk") {
+          this.schedule();
+        }
       })
     );
   }
@@ -261,7 +314,7 @@ class OpmPreview {
       openModes.set(this.doc.uri.toString(), this.mode);
     }
     this.ready = false;
-    this.panel.webview.html = previewHtml(origin, this.mode, this.available(), undefined, this.theme, colorThemeKind(), this.pdfModes());
+    this.panel.webview.html = previewHtml(origin, this.mode, this.available(), undefined, this.theme, colorThemeKind(), this.pdfModes(), this.layout, this.zoom);
   }
 
   /** VS Code's color theme changed: with "auto" the preview follows it. */
@@ -303,15 +356,23 @@ class OpmPreview {
     this.panel.dispose();
   }
 
-  private onMessage(msg: { type?: string; mode?: string; theme?: unknown }): void {
+  private onMessage(msg: { type?: string; mode?: string; theme?: unknown; layout?: unknown; zoom?: unknown }): void {
     if (msg.type === "ready") {
       this.ready = true;
       void this.refresh();
     } else if (msg.type === "theme" && isPreviewTheme(msg.theme)) {
       this.theme = msg.theme;
       void this.context.workspaceState.update("oddity.previewTheme", this.theme);
+    } else if (msg.type === "layout" && isPreviewLayout(msg.layout)) {
+      this.layout = msg.layout;
+      void this.context.workspaceState.update("oddity.previewLayout", this.layout);
+    } else if (msg.type === "zoom" && isPreviewZoom(msg.zoom)) {
+      this.zoom = msg.zoom;
+      void this.context.workspaceState.update("oddity.previewZoom", this.zoom);
     } else if (msg.type === "mode" && isPreviewMode(msg.mode)) {
       this.mode = msg.mode;
+      lastMode = msg.mode;
+      void this.context.workspaceState.update("oddity.previewMode", msg.mode);
       openModes.set(this.doc.uri.toString(), this.mode);
       void this.refresh();
     } else if (msg.type === "openOutput" && this.output) {
@@ -475,6 +536,13 @@ const REFRESH = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 
 /** The codicon "file-pdf", inline. */
 const FILE_PDF = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><path d="M13.5 7H13V5.414C13 5.016 12.842 4.635 12.561 4.353L9.647 1.439C9.366 1.158 8.984 1 8.586 1H5C3.895 1 3 1.895 3 3V7H2.5C1.673 7 1 7.673 1 8.5V13.5C1 14.327 1.673 15 2.5 15H13.5C14.327 15 15 14.327 15 13.5V8.5C15 7.673 14.327 7 13.5 7ZM9 2.207L11.793 5H9.5C9.224 5 9 4.776 9 4.5V2.207ZM4 3C4 2.448 4.448 2 5 2H8V4.5C8 5.328 8.672 6 9.5 6H12V7H4V3ZM14 13.5C14 13.775 13.775 14 13.5 14H2.5C2.224 14 2 13.775 2 13.5V8.5C2 8.225 2.224 8 2.5 8H13.5C13.775 8 14 8.225 14 8.5V13.5Z"/><path d="M4.5 9H3.5C3.224 9 3 9.224 3 9.5V12.5C3 12.776 3.224 13 3.5 13C3.776 13 4 12.776 4 12.5V12H4.5C5.327 12 6 11.327 6 10.5C6 9.673 5.327 9 4.5 9ZM4.5 11H4V10H4.5C4.776 10 5 10.225 5 10.5C5 10.775 4.776 11 4.5 11Z"/><path d="M8 9H7.5C7.224 9 7 9.224 7 9.5V12.5C7 12.776 7.224 13 7.5 13H8C9.103 13 10 12.103 10 11C10 9.897 9.103 9 8 9ZM8 12V10C8.552 10 9 10.448 9 11C9 11.552 8.552 12 8 12Z"/><path d="M13 9H11.5C11.224 9 11 9.224 11 9.5V12.5C11 12.776 11.224 13 11.5 13C11.776 13 12 12.776 12 12.5V12H12.5C12.776 12 13 11.776 13 11.5C13 11.224 12.776 11 12.5 11H12V10H13C13.276 10 13.5 9.776 13.5 9.5C13.5 9.224 13.276 9 13 9Z"/></svg>`;
 
+/** The codicons "zoom-in" and "zoom-out", inline. */
+const ZOOM_IN = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><path d="M6.5 4C6.77614 4 7 4.22386 7 4.5V6H8.5C8.77614 6 9 6.22386 9 6.5C9 6.77614 8.77614 7 8.5 7H7V8.5C7 8.77614 6.77614 9 6.5 9C6.22386 9 6 8.77614 6 8.5V7H4.5C4.22386 7 4 6.77614 4 6.5C4 6.22386 4.22386 6 4.5 6H6V4.5C6 4.22386 6.22386 4 6.5 4ZM6.5 1C9.53757 1 12 3.46243 12 6.5C12 7.83875 11.5216 9.06578 10.7266 10.0195L13.8535 13.1465C14.0488 13.3417 14.0488 13.6583 13.8535 13.8535C13.6583 14.0488 13.3417 14.0488 13.1465 13.8535L10.0195 10.7266C9.06578 11.5216 7.83875 12 6.5 12C3.46243 12 1 9.53757 1 6.5C1 3.46243 3.46243 1 6.5 1ZM6.5 2C4.01472 2 2 4.01472 2 6.5C2 8.98528 4.01472 11 6.5 11C8.98528 11 11 8.98528 11 6.5C11 4.01472 8.98528 2 6.5 2Z"/></svg>`;
+const ZOOM_OUT = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><path d="M8.5 6C8.77614 6 9 6.22386 9 6.5C9 6.77614 8.77614 7 8.5 7H4.5C4.22386 7 4 6.77614 4 6.5C4 6.22386 4.22386 6 4.5 6H8.5ZM6.5 1C9.53757 1 12 3.46243 12 6.5C12 7.83875 11.5216 9.06578 10.7266 10.0195L13.8535 13.1465C14.0488 13.3417 14.0488 13.6583 13.8535 13.8535C13.6583 14.0488 13.3417 14.0488 13.1465 13.8535L10.0195 10.7266C9.06578 11.5216 7.83875 12 6.5 12C3.46243 12 1 9.53757 1 6.5C1 3.46243 3.46243 1 6.5 1ZM6.5 2C4.01472 2 2 4.01472 2 6.5C2 8.98528 4.01472 11 6.5 11C8.98528 11 11 8.98528 11 6.5C11 4.01472 8.98528 2 6.5 2Z"/></svg>`;
+
+/** The codicon "book", inline. */
+const BOOK = `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" fill="currentColor"><path d="M2.5 2C1.67157 2 1 2.67157 1 3.5V12.5C1 13.3284 1.67157 14 2.5 14H6C6.8178 14 7.54389 13.6073 8 13.0002C8.45612 13.6073 9.1822 14 10 14H13.5C14.3284 14 15 13.3284 15 12.5V3.5C15 2.67157 14.3284 2 13.5 2H10C9.1822 2 8.45612 2.39267 8 2.99976C7.54389 2.39267 6.8178 2 6 2H2.5ZM7.5 4.5V11.5C7.5 12.3284 6.82843 13 6 13H2.5C2.22386 13 2 12.7761 2 12.5V3.5C2 3.22386 2.22386 3 2.5 3H6C6.82843 3 7.5 3.67157 7.5 4.5ZM8.5 11.5V4.5C8.5 3.67157 9.17157 3 10 3H13.5C13.7761 3 14 3.22386 14 3.5V12.5C14 12.7761 13.7761 13 13.5 13H10C9.17157 13 8.5 12.3284 8.5 11.5Z"/></svg>`;
+
 /**
  * The panel around the preview frame. With `collection` (the folder's name)
  * it shows a chunk run of the whole folder: no mode menu, but a Rebuild button.
@@ -486,7 +554,9 @@ export function previewHtml(
   collection?: string,
   theme: PreviewTheme = "auto",
   kind: "dark" | "light" = "dark",
-  pdfModes: readonly PreviewMode[] = []
+  pdfModes: readonly PreviewMode[] = [],
+  layout: PreviewLayout = "single",
+  zoom: PreviewZoom = "fit"
 ): string {
   const nonce = randomBytes(16).toString("base64");
   const csp = [
@@ -501,11 +571,18 @@ export function previewHtml(
   const themeOptions = (["auto", "dark", "light"] as const)
     .map((t) => `<option value="${t}"${t === theme ? " selected" : ""}>${t}</option>`)
     .join("");
-  const themeSelect = `<label id="themeLabel"${mode === "print" ? " hidden" : ""}>Theme <select id="theme" title="Color theme of the preview">${themeOptions}</select></label>`;
+  const themeSelect = `<label id="themeLabel"${mode === "print" || SHEET_MODES.includes(mode) ? " hidden" : ""}>Theme <select id="theme" title="Color theme of the preview">${themeOptions}</select></label>`;
+  const sheetTools = `<span id="sheetTools" class="group"${SHEET_MODES.includes(mode) ? "" : " hidden"}>
+    <button id="layout" class="icon" title="Show pages side by side, as in a printed book" aria-label="Show pages side by side" aria-pressed="${layout === "spread"}">${BOOK}</button>
+    <button id="zoomOut" class="icon" title="Zoom out (or Ctrl+scroll in the pages)" aria-label="Zoom out">${ZOOM_OUT}</button>
+    <button id="zoomFit" class="zoom" title="Fit the pages to the panel" aria-label="Zoom level; fit the pages to the panel">${zoom === "fit" ? "Fit" : Math.round(zoom * 100) + "%"}</button>
+    <button id="zoomIn" class="icon" title="Zoom in (or Ctrl+scroll in the pages)" aria-label="Zoom in">${ZOOM_IN}</button>
+  </span>`;
   const controls = collection === undefined
     ? `<label>Output <select id="mode">${options}</select></label>
   <button id="open" title="Open output in editor" aria-label="Open output in editor" disabled>${GO_TO_FILE}</button>
   <button id="export" class="icon" title="Export PDF" aria-label="Export PDF"${pdfModes.includes(mode) ? "" : " hidden"}>${FILE_PDF}</button>
+  ${sheetTools}
   ${themeSelect}`
     : `<span class="name" title="Every XML file directly in this folder, chunked as opm chunk does">${escapeHtml(collection)}</span>
   <button id="rebuild" class="icon" title="Chunk the collection again, with the saved files" aria-label="Rebuild">${REFRESH}</button>
@@ -524,9 +601,16 @@ export function previewHtml(
   button { cursor: pointer; }
   #open, .icon { display: inline-flex; align-items: center; padding: 3px 4px; }
   #open svg, .icon svg { flex: none; }
+  .group { display: inline-flex; align-items: center; gap: 2px; }
+  .zoom { min-width: 3.6em; padding: 2px 4px; font-variant-numeric: tabular-nums; }
+  button[aria-pressed="true"] { background: var(--vscode-inputOption-activeBackground, var(--vscode-toolbar-activeBackground)); border-color: var(--vscode-inputOption-activeBorder, var(--vscode-focusBorder)); color: var(--vscode-inputOption-activeForeground, inherit); }
   button:disabled { opacity: .5; cursor: default; }
   .status { margin-left: auto; color: var(--vscode-descriptionForeground); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .status.busy::before { content: "⟳ "; }
+  /* Working: a badge, so a refresh in progress catches the eye */
+  .status.busy { flex: none; max-width: 60%; padding: 1px 8px; border-radius: 10px; color: var(--vscode-badge-foreground); background: var(--vscode-badge-background); }
+  .status.busy::before { content: "⟳"; display: inline-block; margin-right: 4px; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .status.busy::before { animation: none; } }
   .name { font-weight: 600; white-space: nowrap; }
   .location { flex: 1 1 auto; min-width: 8em; font: inherit; font-family: var(--vscode-editor-font-family, monospace); color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; padding: 2px 6px; }
   .location:focus { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
@@ -541,7 +625,8 @@ export function previewHtml(
     color-scheme: dark;
     --vscode-editor-background: #1e1e1e; --vscode-foreground: #d4d4d4;
     --vscode-panel-border: #2b2b2b;
-    --vscode-input-foreground: #d4d4d4; --vscode-input-background: #313131; --vscode-input-border: #3c3c3c;
+    --vscode-input-foreground: #d4d4d4; --vscode-input-background: #313131; --vscode-input-border: #3c3c3c; --vscode-badge-background: #616161; --vscode-badge-foreground: #f8f8f8;
+    --vscode-inputOption-activeBackground: rgba(36,137,219,.51); --vscode-inputOption-activeBorder: #2488db; --vscode-inputOption-activeForeground: #fff;
     --vscode-descriptionForeground: #9d9d9d; --vscode-errorForeground: #f48771;
     --vscode-textCodeBlock-background: #252526; --vscode-textLink-foreground: #4daafc; --vscode-focusBorder: #007fd4;
   }
@@ -550,11 +635,14 @@ export function previewHtml(
     color-scheme: light;
     --vscode-editor-background: #ffffff; --vscode-foreground: #3b3b3b;
     --vscode-panel-border: #cccccc;
-    --vscode-input-foreground: #3b3b3b; --vscode-input-background: #ffffff; --vscode-input-border: #cecece;
+    --vscode-input-foreground: #3b3b3b; --vscode-input-background: #ffffff; --vscode-input-border: #cecece; --vscode-badge-background: #cccccc; --vscode-badge-foreground: #3b3b3b;
+    --vscode-inputOption-activeBackground: rgba(0,144,241,.2); --vscode-inputOption-activeBorder: #005fb8; --vscode-inputOption-activeForeground: #000;
     --vscode-descriptionForeground: #616161; --vscode-errorForeground: #e51400;
     --vscode-textCodeBlock-background: #f3f3f3; --vscode-textLink-foreground: #006ab1; --vscode-focusBorder: #0090f1;
   }
   body[data-oddity-theme="light"] #frame { background: #fff; }
+  /* Typst and LaTeX pages lie on VS Code's editor background */
+  #frame.sheets { background: transparent; }
 </style>
 </head>
 <body>
@@ -579,9 +667,16 @@ export function previewHtml(
   /** Theme menu: "auto" follows the VS Code color theme (themeKind). */
   let themeSetting = ${JSON.stringify(theme)};
   let themeKind = ${JSON.stringify(kind)};
+  let layout = ${JSON.stringify(layout)};
+  let zoom = ${JSON.stringify(zoom)};
+  const zoomLabel = () => { if ($("zoomFit")) $("zoomFit").textContent = zoom === "fit" ? "Fit" : Math.round(zoom * 100) + "%"; };
+  const toFrame = (m) => { if (frame.contentWindow) frame.contentWindow.postMessage(m, "*"); };
   const effectiveTheme = () => (themeSetting === "auto" ? themeKind : themeSetting);
+  const SHEET_MODES = ${JSON.stringify(SHEET_MODES)};
+  /** Typst and LaTeX pages stay light, on VS Code's own colors: no theme to pick. */
+  const themed = () => !SHEET_MODES.includes(mode);
   function applyChrome() {
-    if (themeSetting === "auto") document.body.removeAttribute("data-oddity-theme");
+    if (themeSetting === "auto" || !themed()) document.body.removeAttribute("data-oddity-theme");
     else document.body.setAttribute("data-oddity-theme", themeSetting);
   }
   /** Tell the preview frame which theme to render with. */
@@ -599,8 +694,9 @@ export function previewHtml(
   if ($("mode")) $("mode").onchange = (e) => {
     chunkPath = null;
     $("export").hidden = !${JSON.stringify(pdfModes)}.includes(e.target.value);
-    // Print output is for paper: no color theme to pick
-    $("themeLabel").hidden = e.target.value === "print";
+    // Print, Typst and LaTeX output is for paper: no color theme to pick
+    $("themeLabel").hidden = e.target.value === "print" || SHEET_MODES.includes(e.target.value);
+    $("sheetTools").hidden = !SHEET_MODES.includes(e.target.value);
     vscode.postMessage({ type: "mode", mode: e.target.value });
   };
   if ($("theme")) $("theme").onchange = (e) => {
@@ -609,6 +705,16 @@ export function previewHtml(
     sendTheme();
     vscode.postMessage({ type: "theme", theme: themeSetting });
   };
+  on("layout", () => {
+    layout = layout === "spread" ? "single" : "spread";
+    $("layout").setAttribute("aria-pressed", String(layout === "spread"));
+    toFrame({ oddityLayout: layout });
+    vscode.postMessage({ type: "layout", layout });
+  });
+  // The frame works out the new zoom and reports it (oddityZoomed)
+  on("zoomIn", () => toFrame({ oddityZoom: "in" }));
+  on("zoomOut", () => toFrame({ oddityZoom: "out" }));
+  on("zoomFit", () => toFrame({ oddityZoom: "fit" }));
   applyChrome();
   const took = (ms) => ms < 2000 ? ms + " ms" : (ms / 1000).toFixed(1) + " s";
   $("log").onclick = () => vscode.postMessage({ type: "log" });
@@ -627,6 +733,12 @@ export function previewHtml(
       // The frame loaded with no stored theme: tell it ours
       if (m.oddityThemeRequest) {
         sendTheme();
+        return;
+      }
+      if (m.oddityZoomed !== undefined) {
+        zoom = m.oddityZoomed;
+        zoomLabel();
+        vscode.postMessage({ type: "zoom", zoom });
         return;
       }
       if (!m.oddityPreview) return;
@@ -668,6 +780,12 @@ export function previewHtml(
         // Stay on the chunk page being read, if it is still there
         if (mode === "chunk" && chunkPath) url.pathname = chunkPath;
         url.searchParams.set("v", m.v);
+        if (SHEET_MODES.includes(mode)) {
+          url.searchParams.set("layout", layout);
+          if (zoom !== "fit") url.searchParams.set("zoom", zoom);
+        }
+        frame.classList.toggle("sheets", SHEET_MODES.includes(mode));
+        applyChrome();
         frame.src = url.toString();
         sendTheme();
         if (stale) setStatus(m.message || UNSAVED);

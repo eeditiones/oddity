@@ -4,7 +4,7 @@ import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { ChunkProgress, OpmHelper } from "./helper";
-import { colorThemeKind, initialPreviewTheme, isInside, isPreviewTheme, PreviewTheme, previewHtml } from "./previewPanel";
+import { colorThemeKind, initialPreviewTheme, isInside, isPreviewTheme, PreviewTheme, previewHtml, watchProject } from "./previewPanel";
 import { findOpmProject, OpmProject } from "./project";
 import { chunkPage } from "./render";
 import { PreviewServer } from "./server";
@@ -69,16 +69,21 @@ export class CollectionPreview {
         }
       }),
       // Any file of the project may change the pages: the documents, the ODD,
-      // CSS, templates, opm.toml
+      // CSS, templates, opm.toml; saved in VS Code or changed on disk
       vscode.workspace.onDidSaveTextDocument((saved) => {
         if (isInside(saved.uri.fsPath, this.project.scope)) {
-          this.changed = true;
-          if (!this.building) {
-            this.post({ type: "stale", dirty: true, message: STALE });
-          }
+          this.filesChanged();
         }
-      })
+      }),
+      watchProject(project, () => this.filesChanged())
     );
+  }
+
+  private filesChanged(): void {
+    this.changed = true;
+    if (!this.building) {
+      this.post({ type: "stale", dirty: true, message: STALE });
+    }
   }
 
   reveal(): void {

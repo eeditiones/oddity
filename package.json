@@ -435,7 +435,7 @@
             "latex"
           ],
           "default": "web",
-          "markdownDescription": "Output mode a new opm preview starts with. `typst` needs the typst command, `latex` an opm with LaTeX output; without them the preview starts with `web`."
+          "markdownDescription": "Output mode a new opm preview starts with until one is picked in a preview: after that, previews in the workspace start with the mode last picked. `typst` needs the typst command, `latex` an opm with LaTeX output; without them the preview starts with `web`."
         },
         "oddity.opm.previewTheme": {
           "type": "string",
@@ -460,7 +460,7 @@
         "oddity.opm.ruleHover": {
           "type": "boolean",
           "default": true,
-          "markdownDescription": "Hovering an element name in an XML file of an opm project shows which ODD model processes it, in the output mode of the file's preview (else `#oddity.opm.defaultMode#`)."
+          "markdownDescription": "Hovering an element name in an XML file of an opm project shows which ODD model processes it, in the output mode of the file's preview (else the mode a new preview would start with)."
         },
         "oddity.xml.autoCloseTags": {
           "type": "boolean",

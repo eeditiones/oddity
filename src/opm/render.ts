@@ -62,7 +62,7 @@ export function typstPage(pages: string[], v: number): string {
     else { img.addEventListener('load', one); img.addEventListener('error', one); }
   });
 })();
-</script>${THEME}</body></html>`;
+</script>${SHEET_VIEW}</body></html>`;
 }
 
 /**
@@ -80,25 +80,64 @@ try {
   pdfjs.GlobalWorkerOptions.workerSrc = ${JSON.stringify(pdfjs + "/pdf.worker.min.mjs")};
   const doc = await pdfjs.getDocument(${JSON.stringify(encodeURI(pdf) + "?v=" + v)}).promise;
   const ratio = window.devicePixelRatio || 1;
+  const sheets = new Map();
+  // Pages near the viewport are drawn at the zoom (at most 4 device pixels per
+  // CSS pixel), the others at 100 %: a long document at 400 % would fill memory
+  const want = (s) => s.near ? Math.min(4, ratio * Math.max(1, window.__oddityZoom ? window.__oddityZoom() : 1)) : ratio;
+  async function draw(s, scale) {
+    if (s.scale === scale) return;
+    s.scale = scale;
+    if (s.task) s.task.cancel();
+    // Draw off screen, then copy: resizing the canvas would blank it meanwhile
+    const off = document.createElement('canvas');
+    off.width = Math.floor(s.view.width * scale);
+    off.height = Math.floor(s.view.height * scale);
+    const task = s.task = s.page.render({ canvasContext: off.getContext('2d'), viewport: s.view, transform: scale === 1 ? null : [scale, 0, 0, scale, 0, 0] });
+    try {
+      await task.promise;
+    } catch (e) {
+      if (e && e.name === 'RenderingCancelledException') return;
+      throw e;
+    }
+    s.task = null;
+    s.canvas.width = off.width;
+    s.canvas.height = off.height;
+    s.canvas.getContext('2d').drawImage(off, 0, 0);
+  }
   for (let n = 1; n <= doc.numPages; n++) {
     const page = await doc.getPage(n);
     // CSS pixels at 96 dpi, as the browser shows a PDF at 100 %
     const view = page.getViewport({ scale: 96 / 72 });
     const canvas = document.createElement('canvas');
     canvas.className = 'sheet';
-    canvas.width = Math.floor(view.width * ratio);
-    canvas.height = Math.floor(view.height * ratio);
     canvas.style.width = view.width + 'px';
+    canvas.style.aspectRatio = view.width + ' / ' + view.height;
     canvas.setAttribute('aria-label', 'Page ' + n);
     document.body.appendChild(canvas);
-    await page.render({ canvasContext: canvas.getContext('2d'), viewport: view, transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0] }).promise;
+    const s = { page, view, canvas, scale: 0, near: false, task: null };
+    sheets.set(canvas, s);
+    await draw(s, ratio);
   }
+  const redraw = (s) => draw(s, want(s)).catch(fail);
+  const seen = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      const s = sheets.get(e.target);
+      s.near = e.isIntersecting;
+      redraw(s);
+    }
+  }, { root: document, rootMargin: '100% 0px' });
+  sheets.forEach((s) => seen.observe(s.canvas));
+  let timer;
+  window.__oddityRedraw = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => sheets.forEach(redraw), 200);
+  };
   window.__oddityScroll.restore();
   parent.postMessage({ oddityPreview: 'done', pages: doc.numPages }, '*');
 } catch (e) {
   fail(e);
 }
-</script>${THEME}</body></html>`;
+</script>${SHEET_VIEW}</body></html>`;
 }
 
 /**
@@ -278,18 +317,104 @@ window.PagedConfig = {
 
 /** The sheet look of the print preview, for Typst's pages. */
 const TYPST_CSS = /* css */ `
-html, body { margin: 0; padding: 0; background: #efece4; }
+/* No background of its own: the panel's, VS Code's editor background, shows
+   through. "light dark" matches the panel's color scheme, else the browser
+   paints the frame opaque. */
+:root { color-scheme: light dark; }
+html, body { margin: 0; padding: 0; background: transparent; }
 body { display: flex; flex-direction: column; align-items: center; padding: 12mm 12px; gap: 12mm; box-sizing: border-box; }
 .sheet {
   display: block; max-width: 100%; height: auto; background: #fff; border-radius: 2px;
-  box-shadow: 0 1px 2px rgba(31,29,26,.10), 0 4px 10px rgba(31,29,26,.08), 0 12px 28px rgba(31,29,26,.10);
+  box-shadow: 0 0 0 1px rgba(0,0,0,.08), 0 1px 2px rgba(0,0,0,.18), 0 4px 10px rgba(0,0,0,.14), 0 12px 28px rgba(0,0,0,.16);
 }
-/* Dark theme: dim the canvas; the SVG sheets keep their own colors */
-html[data-oddity-theme=dark], html[data-oddity-theme=dark] body { background: #161616; }
-html[data-oddity-theme=dark] .sheet {
-  box-shadow: 0 1px 2px rgba(0,0,0,.5), 0 4px 10px rgba(0,0,0,.4), 0 12px 28px rgba(0,0,0,.45);
+/* Spreads: odd pages on the right, even on the left, meeting at the spine */
+html[data-oddity-layout=spread] body {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 3px; row-gap: 12mm; align-items: start;
 }
+html[data-oddity-layout=spread] .sheet:nth-of-type(odd) { justify-self: start; }
+html[data-oddity-layout=spread] .sheet:nth-of-type(even) { justify-self: end; }
+html[data-oddity-layout=spread] .sheet:first-of-type { grid-column: 2; }
+/* Zoomed: natural size times the zoom, scrolling sideways when wider than the panel */
+html[data-oddity-zoomed] body { width: max-content; min-width: 100%; }
+html[data-oddity-zoomed] .sheet { max-width: none; zoom: var(--oddity-zoom); }
+html[data-oddity-zoomed][data-oddity-layout=spread] body { grid-template-columns: repeat(2, max-content); justify-content: center; }
 `;
+
+/**
+ * Layout and zoom of the sheets. Layout: a single column, or book-style
+ * spreads (page 1 alone on the right, then 2–3, 4–5…). Zoom: "fit" (natural
+ * size, shrunk to the width of the panel) or a factor. The panel sets both
+ * with the `layout` and `zoom` query parameters when it loads the frame, and
+ * with `oddityLayout` and `oddityZoom` ("in", "out", "fit") messages, which
+ * need no reload; Ctrl+wheel (and pinching a trackpad) zooms too. The frame
+ * reports each new zoom with an `oddityZoomed` message.
+ */
+const SHEET_VIEW = `<script>
+(function () {
+  var root = document.documentElement, zoom = "fit";
+  var STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4];
+  function layout(l) {
+    if (l === "spread" || l === "single") root.setAttribute("data-oddity-layout", l);
+  }
+  /** The scale the sheets show at: with "fit", the first one's. */
+  function scale() {
+    if (zoom !== "fit") return zoom;
+    var s = document.querySelector(".sheet");
+    var natural = s && (s.naturalWidth || parseFloat(s.style.width));
+    return natural ? s.getBoundingClientRect().width / natural : 1;
+  }
+  function apply(z, report) {
+    if (z !== "fit") {
+      z = Number(z);
+      if (!(z > 0)) return;
+      z = Math.min(4, Math.max(0.25, Math.round(z * 100) / 100));
+    }
+    if (z === zoom) return;
+    // Keep the same part of the document in view
+    var se = document.scrollingElement;
+    var fx = se.scrollWidth ? (se.scrollLeft + se.clientWidth / 2) / se.scrollWidth : 0;
+    var fy = se.scrollHeight ? se.scrollTop / se.scrollHeight : 0;
+    zoom = z;
+    if (z === "fit") {
+      root.removeAttribute("data-oddity-zoomed");
+      root.style.removeProperty("--oddity-zoom");
+    } else {
+      root.setAttribute("data-oddity-zoomed", "");
+      root.style.setProperty("--oddity-zoom", String(z));
+    }
+    se.scrollLeft = fx * se.scrollWidth - se.clientWidth / 2;
+    se.scrollTop = fy * se.scrollHeight;
+    if (window.__oddityRedraw) window.__oddityRedraw();
+    if (report) parent.postMessage({ oddityZoomed: z }, "*");
+  }
+  function step(up) {
+    var c = scale(), i;
+    if (up) {
+      for (i = 0; i < STEPS.length - 1 && STEPS[i] <= c + 0.005; i++);
+    } else {
+      for (i = STEPS.length - 1; i > 0 && STEPS[i] >= c - 0.005; i--);
+    }
+    apply(STEPS[i], true);
+  }
+  /** For the LaTeX pages: the resolution to draw at. */
+  window.__oddityZoom = function () { return zoom === "fit" ? 1 : zoom; };
+  var q = new URLSearchParams(location.search);
+  layout(q.get("layout"));
+  if (q.get("zoom")) apply(q.get("zoom"), false);
+  window.addEventListener("message", function (e) {
+    var d = e.data;
+    if (!d) return;
+    if (d.oddityLayout) layout(d.oddityLayout);
+    if (d.oddityZoom === "in" || d.oddityZoom === "out") step(d.oddityZoom === "in");
+    else if (d.oddityZoom === "fit") apply("fit", true);
+  });
+  window.addEventListener("wheel", function (e) {
+    if (!e.ctrlKey) return;
+    e.preventDefault();
+    apply(scale() * Math.exp(-e.deltaY * 0.01), true);
+  }, { passive: false });
+})();
+</script>`;
 
 const LATEX_SOURCE_CSS =
   "body{margin:0;padding:1rem;color:#222;background:#fff;font:13px/1.5 system-ui,sans-serif}.note{margin:0 0 1rem;padding:.5rem .75rem;border-left:3px solid #c90;background:#fbf6e9}pre{margin:0;font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap}" +
